@@ -12,6 +12,10 @@ import { ConfigService } from "@/services/config";
 import { ProviderService } from "@/services/provider";
 import { TransformerService } from "@/services/transformer";
 import { Transformer } from "@/types/transformer";
+import { mkdir, writeFile } from "fs/promises";
+import { join } from "path";
+import { homedir } from "os";
+import { existsSync } from "fs";
 
 // Extend FastifyInstance to include custom services
 declare module "fastify" {
@@ -23,6 +27,59 @@ declare module "fastify" {
 
   interface FastifyRequest {
     provider?: string;
+    requestId?: string;
+  }
+}
+
+/**
+ * Write LLM request/response to a separate log file
+ * Each request gets its own file with timestamp
+ */
+async function writeLLMLog(
+  requestId: string,
+  provider: string,
+  model: string,
+  requestBody: any,
+  responseData: any,
+  startTime: number,
+  endTime: number
+): Promise<void> {
+  try {
+    const logDir = join(homedir(), ".claude-code-router", "llm-logs");
+    if (!existsSync(logDir)) {
+      await mkdir(logDir, { recursive: true });
+    }
+
+    const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const logFileName = `${timestamp}-${requestId}.json`;
+    const logFilePath = join(logDir, logFileName);
+
+    const logEntry = {
+      timestamp: new Date().toISOString(),
+      requestId,
+      provider,
+      model,
+      request: {
+        messages: requestBody.messages,
+        system: requestBody.system,
+        tools: requestBody.tools,
+        stream: requestBody.stream,
+        max_tokens: requestBody.max_tokens,
+        temperature: requestBody.temperature,
+        top_p: requestBody.top_p,
+      },
+      response: responseData,
+      timing: {
+        startTime: new Date(startTime).toISOString(),
+        endTime: new Date(endTime).toISOString(),
+        duration: endTime - startTime,
+      },
+    };
+
+    await writeFile(logFilePath, JSON.stringify(logEntry, null, 2), "utf-8");
+  } catch (error) {
+    // Silently fail to avoid interrupting the main flow
+    console.error("Failed to write LLM log:", error);
   }
 }
 
@@ -40,6 +97,12 @@ async function handleTransformerEndpoint(
   const body = req.body as any;
   const providerName = req.provider!;
   const provider = fastify.providerService.getProvider(providerName);
+
+  // Generate unique request ID
+  const requestId = `req-${Date.now()}-${Math.random().toString(36).substring(7)}`;
+  (req as any).requestId = requestId;
+
+  const startTime = Date.now();
 
   // Validate provider exists
   if (!provider) {
@@ -75,6 +138,16 @@ async function handleTransformerEndpoint(
       }
     );
 
+    // Clone response for logging (since reading it consumes the stream)
+    let responseData: any = null;
+    if (response.ok && !requestBody.stream) {
+      try {
+        responseData = await response.clone().json();
+      } catch (e) {
+        responseData = { error: "Failed to parse response" };
+      }
+    }
+
     // Process response transformer chain
     const finalResponse = await processResponseTransformers(
       requestBody,
@@ -86,6 +159,18 @@ async function handleTransformerEndpoint(
         req,
       }
     );
+
+    // Write LLM log to separate file
+    const endTime = Date.now();
+    writeLLMLog(
+      requestId,
+      providerName,
+      requestBody.model,
+      requestBody,
+      responseData,
+      startTime,
+      endTime
+    ).catch(err => console.error("Failed to write LLM log:", err));
 
     // Format and return response
     return formatResponse(finalResponse, reply, body);
@@ -350,9 +435,9 @@ async function sendRequestToProvider(
     }
   }
 
-  // Log request to provider
-  fastify.log.info({
-    type: "llm_request",
+  // Log request to provider (LLM 原始输入)
+  fastify.log.debug({
+    type: "llm_request_to_provider",
     provider: provider.name,
     model: requestBody.model,
     url: url.toString(),
@@ -365,7 +450,7 @@ async function sendRequestToProvider(
       temperature: requestBody.temperature,
       top_p: requestBody.top_p,
     }),
-  }, "Sending request to LLM provider");
+  }, ">>> [LLM IN] Sending request to LLM provider");
 
   const response = await sendUnifiedRequest(
     url,
@@ -379,33 +464,33 @@ async function sendRequestToProvider(
     fastify.log
   );
 
-  // Log response from provider (for non-streaming responses)
+  // Log response from provider (LLM 原始输出) - for non-streaming responses
   if (response.ok && !requestBody.stream) {
     try {
       const responseData = await response.clone().json();
-      fastify.log.info({
-        type: "llm_response",
+      fastify.log.debug({
+        type: "llm_response_from_provider",
         provider: provider.name,
         model: requestBody.model,
         status: response.status,
         body: JSON.stringify(responseData),
-      }, "Received response from LLM provider");
+      }, "<<< [LLM OUT] Received response from LLM provider");
     } catch (e) {
-      fastify.log.info({
-        type: "llm_response",
+      fastify.log.debug({
+        type: "llm_response_parse_error",
         provider: provider.name,
         model: requestBody.model,
         status: response.status,
         error: "Failed to parse response JSON",
-      }, "Received response from LLM provider (unparseable)");
+      }, "<<< [LLM OUT] Received unparseable response from LLM provider");
     }
   } else if (response.ok) {
-    fastify.log.info({
-      type: "llm_response_stream",
+    fastify.log.debug({
+      type: "llm_response_stream_from_provider",
       provider: provider.name,
       model: requestBody.model,
       status: response.status,
-    }, "Received streaming response from LLM provider");
+    }, "<<< [LLM STREAM] Received streaming response from LLM provider");
   }
 
   // Handle request errors
