@@ -350,6 +350,23 @@ async function sendRequestToProvider(
     }
   }
 
+  // Log request to provider
+  fastify.log.info({
+    type: "llm_request",
+    provider: provider.name,
+    model: requestBody.model,
+    url: url.toString(),
+    body: JSON.stringify({
+      messages: requestBody.messages,
+      system: requestBody.system,
+      tools: requestBody.tools,
+      stream: requestBody.stream,
+      max_tokens: requestBody.max_tokens,
+      temperature: requestBody.temperature,
+      top_p: requestBody.top_p,
+    }),
+  }, "Sending request to LLM provider");
+
   const response = await sendUnifiedRequest(
     url,
     requestBody,
@@ -361,6 +378,35 @@ async function sendRequestToProvider(
     context,
     fastify.log
   );
+
+  // Log response from provider (for non-streaming responses)
+  if (response.ok && !requestBody.stream) {
+    try {
+      const responseData = await response.clone().json();
+      fastify.log.info({
+        type: "llm_response",
+        provider: provider.name,
+        model: requestBody.model,
+        status: response.status,
+        body: JSON.stringify(responseData),
+      }, "Received response from LLM provider");
+    } catch (e) {
+      fastify.log.info({
+        type: "llm_response",
+        provider: provider.name,
+        model: requestBody.model,
+        status: response.status,
+        error: "Failed to parse response JSON",
+      }, "Received response from LLM provider (unparseable)");
+    }
+  } else if (response.ok) {
+    fastify.log.info({
+      type: "llm_response_stream",
+      provider: provider.name,
+      model: requestBody.model,
+      status: response.status,
+    }, "Received streaming response from LLM provider");
+  }
 
   // Handle request errors
   if (!response.ok) {

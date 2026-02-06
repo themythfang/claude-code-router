@@ -149,16 +149,39 @@ async function getServer(options: RunOptions = {}) {
       if (config.LOG === undefined) {
         config.LOG = true;
       }
-      loggerConfig = {
-        level: config.LOG_LEVEL || "debug",
-        stream: createStream(generator, {
-          path: HOME_DIR,
-          maxFiles: 3,
-          interval: "1d",
-          compress: false,
-          maxSize: "50M"
-        }),
+      // Create stream for pino
+      const stream = createStream(generator, {
+        path: HOME_DIR,
+        maxFiles: 3,
+        interval: "1d",
+        compress: false,
+        maxSize: "50M"
+      });
+
+      // Create a custom pino instance with caller info
+      // Use a function to capture caller stack
+      const getCaller = () => {
+        const stack = new Error().stack || '';
+        const lines = stack.split('\n').slice(3);
+        const callerLine = lines.find(line => !line.includes('node_modules'));
+        if (callerLine) {
+          return callerLine.trim().substring(3);
+        }
+        return 'unknown';
       };
+
+      // Create pino logger with custom serializer to add caller
+      const pinoConfig = {
+        level: config.LOG_LEVEL || "debug",
+        formatters: {
+          log (object: any) {
+            return { ...object, caller: getCaller() };
+          }
+        },
+        stream,
+      };
+
+      loggerConfig = pinoConfig;
     } else {
       loggerConfig = false;
     }
